@@ -54,13 +54,26 @@ export class Store {
     if (root) {
       try {
         const file = await root.getFileHandle(store.name, { create: true });
-        store.handle = await file.createSyncAccessHandle();
-        store.handle.truncate(size);
         store.fileHandle = file;
+        try {
+          store.handle = await file.createSyncAccessHandle();
+        } catch {
+          // No sync handle here: a shared worker has none, and the app runs a
+          // job in one (web/v2.js, `Channel`) so a reload reaches it. The async
+          // stream writes at the offsets named below, so the file still goes to
+          // disk instead of the tab's heap — and a heap tops out near two GiB,
+          // which is one film.
+          store.stream = await file.createWritable({ keepExistingData: true });
+          store.resumable = true;
+          return store;
+        }
+        store.handle.truncate(size);
         store.resumable = true;
         return store;
       } catch {
         store.handle = null;
+        store.stream = null;
+        store.fileHandle = null;
       }
     }
     store.memory = new Uint8Array(size);
@@ -75,9 +88,15 @@ export class Store {
     if (root) {
       try {
         const file = await root.getFileHandle(name);
-        store.handle = await file.createSyncAccessHandle();
         store.fileHandle = file;
-        store.size = store.handle.getSize();
+        try {
+          store.handle = await file.createSyncAccessHandle();
+          store.size = store.handle.getSize();
+        } catch {
+          // as in create(): no sync handle in a shared worker
+          store.size = (await file.getFile()).size;
+          store.stream = await file.createWritable({ keepExistingData: true });
+        }
         store.resumable = true;
         return store;
       } catch {
@@ -91,6 +110,8 @@ export class Store {
     this.size = size;
     this.name = name;
     this.handle = null;
+    this.stream = null;
+    this.writes = Promise.resolve();
     this.fileHandle = null;
     this.memory = null;
     this.resumable = false;
@@ -104,12 +125,30 @@ export class Store {
         if (n === 0) throw new Error("could not write the file");
         done += n;
       }
+    } else if (this.stream) {
+      // The caller's buffer is reused, or transferred and gone, the moment
+      // this returns: the copy is the stream's, and the writes keep their order.
+      const copy = bytes.slice();
+      this.writes = this.writes.then(() =>
+        this.stream.write({ type: "write", position: offset, data: copy }));
     } else {
       this.memory.set(bytes, offset);
     }
   }
 
-  read(offset, length) {
+  /// The bytes at `offset`. Awaited: a file the async stream wrote is read
+  /// back through its handle, and that is all that API offers.
+  async read(offset, length) {
+    if (this.stream) {
+      await this.writes;
+      const stream = this.stream;
+      this.stream = null;
+      await stream.close();
+    }
+    if (this.fileHandle && !this.handle) {
+      const file = await this.fileHandle.getFile();
+      return new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
+    }
     if (!this.handle) return this.memory.subarray(offset, offset + length);
     const buf = new Uint8Array(length);
     this.handle.read(buf, { at: offset });
@@ -118,16 +157,28 @@ export class Store {
 
   /// Make what was written durable before anyone is told about it.
   flush() {
-    if (this.handle) this.handle.flush();
+    if (this.handle) {
+      this.handle.flush();
+      return Promise.resolve();
+    }
+    return this.stream ? this.writes : Promise.resolve();
   }
 
   /// The finished file, for the page to save. The OPFS handle is closed here;
   /// the entry stays until cleanup removes it.
   async file(name, type) {
-    if (!this.handle) return new File([this.memory], name, { type });
-    this.handle.flush();
-    this.handle.close();
-    this.handle = null;
+    if (!this.handle && !this.fileHandle) return new File([this.memory], name, { type });
+    if (this.stream) {
+      await this.writes;
+      const stream = this.stream;
+      this.stream = null;
+      await stream.close();
+    }
+    if (this.handle) {
+      this.handle.flush();
+      this.handle.close();
+      this.handle = null;
+    }
     const file = await this.fileHandle.getFile();
     return new File([file], name, { type });
   }
@@ -136,6 +187,10 @@ export class Store {
     if (this.handle) {
       try { this.handle.close(); } catch {}
       this.handle = null;
+    }
+    if (this.stream) {
+      try { await this.stream.abort(); } catch {}
+      this.stream = null;
     }
     this.memory = null;
     const root = await opfsRoot();
@@ -157,12 +212,24 @@ export class Spool {
     if (root) {
       try {
         const file = await root.getFileHandle(spool.name, { create: true });
-        spool.handle = await file.createSyncAccessHandle();
-        spool.handle.truncate(0);
-        spool.resumable = true;
-        return spool;
+        spool.fileHandle = file;
+        try {
+          spool.handle = await file.createSyncAccessHandle();
+          spool.handle.truncate(0);
+          spool.resumable = true;
+          return spool;
+        } catch {
+          // A shared worker has no sync handle (see Store.create): the stream
+          // appends at the offsets named here, so a film's bytes wait on the
+          // disk, not in the worker's heap, until its key arrives.
+          spool.stream = await file.createWritable();
+          spool.resumable = true;
+          return spool;
+        }
       } catch {
         spool.handle = null;
+        spool.stream = null;
+        spool.fileHandle = null;
       }
     }
     return spool;
@@ -175,9 +242,15 @@ export class Spool {
     if (!root) return null;
     try {
       const file = await root.getFileHandle(name);
-      spool.handle = await file.createSyncAccessHandle();
+      spool.fileHandle = file;
+      try {
+        spool.handle = await file.createSyncAccessHandle();
+        spool.length = spool.handle.getSize();
+      } catch {
+        spool.length = (await file.getFile()).size;
+        spool.stream = await file.createWritable({ keepExistingData: true });
+      }
       spool.resumable = true;
-      spool.length = spool.handle.getSize();
       return spool;
     } catch {
       return null;
@@ -188,6 +261,10 @@ export class Spool {
     this.name = name;
     this.length = 0;
     this.handle = null;
+    this.stream = null;
+    this.writes = Promise.resolve();
+    this.readBack = false; // the stream is closed once it has been read
+    this.fileHandle = null;
     this.resumable = false;
     this.parts = []; // memory fallback: [offset, bytes]
   }
@@ -200,13 +277,35 @@ export class Spool {
         if (n === 0) throw new Error("could not write the spool");
         done += n;
       }
+    } else if (this.stream) {
+      const at = this.length;
+      const copy = bytes.slice();
+      this.writes = this.writes.then(() =>
+        this.stream.write({ type: "write", position: at, data: copy }));
+    } else if (this.readBack) {
+      // A stream is closed before what it wrote can be read; appending now
+      // would be silently dropped. Nothing in the client does this.
+      throw new Error("the spool was read before it was finished");
     } else {
       this.parts.push([this.length, bytes.slice()]);
     }
     this.length += bytes.length;
   }
 
-  read(at, length) {
+  /// Bytes at `at`. Awaited: what the async stream wrote is only readable once
+  /// it is closed, and that is all that API offers.
+  async read(at, length) {
+    if (this.stream) {
+      await this.writes;
+      const stream = this.stream;
+      this.stream = null;
+      this.readBack = true;
+      await stream.close();
+    }
+    if (this.fileHandle && !this.handle) {
+      const file = await this.fileHandle.getFile();
+      return new Uint8Array(await file.slice(at, at + length).arrayBuffer());
+    }
     const out = new Uint8Array(length);
     if (this.handle) {
       this.handle.read(out, { at });
@@ -221,13 +320,21 @@ export class Spool {
   }
 
   flush() {
-    if (this.handle) this.handle.flush();
+    if (this.handle) {
+      this.handle.flush();
+      return Promise.resolve();
+    }
+    return this.stream ? this.writes : Promise.resolve();
   }
 
   async discard() {
     if (this.handle) {
       try { this.handle.close(); } catch {}
       this.handle = null;
+    }
+    if (this.stream) {
+      try { await this.stream.abort(); } catch {}
+      this.stream = null;
     }
     this.parts = [];
     this.length = 0;
@@ -295,14 +402,21 @@ export class Journal {
     const slot = seq % 2 ? "a" : "b";
     try {
       const file = await dir.getFileHandle(`${this.id}.${slot}.json`, { create: true });
-      const handle = await file.createSyncAccessHandle();
+      const bytes = enc.encode(JSON.stringify({ ...this.data, seq, slot }));
       try {
-        const bytes = enc.encode(JSON.stringify({ ...this.data, seq, slot }));
-        handle.truncate(0);
-        handle.write(bytes, { at: 0 });
-        handle.flush();
-      } finally {
-        handle.close();
+        const handle = await file.createSyncAccessHandle();
+        try {
+          handle.truncate(0);
+          handle.write(bytes, { at: 0 });
+          handle.flush();
+        } finally {
+          handle.close();
+        }
+      } catch {
+        // no sync handle in a shared worker: the stream writes the same bytes
+        const stream = await file.createWritable();
+        await stream.write(bytes);
+        await stream.close();
       }
     } catch {}
   }

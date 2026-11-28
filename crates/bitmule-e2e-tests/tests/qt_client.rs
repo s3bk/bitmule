@@ -48,6 +48,16 @@ fn qt_bin() -> Option<PathBuf> {
     bin_path("bitmule-qt6", "BITMULE_QT")
 }
 
+/// How big the streamed case's file is: 6 MiB, or what `BITMULE_E2E_BIG_MIB`
+/// says. The owner's failures are with files of hundreds of MiB and more, and
+/// what breaks there does not break at 6.
+fn big_file_mib() -> usize {
+    match std::env::var("BITMULE_E2E_BIG_MIB").ok().and_then(|v| v.parse().ok()) {
+        Some(mib) if mib >= 5 => mib,
+        _ => 6,
+    }
+}
+
 fn need_qt() -> Result<Option<PathBuf>> {
     match qt_bin() {
         Some(p) => Ok(Some(p)),
@@ -297,14 +307,16 @@ async fn the_qt_client_streams_a_big_file_and_the_cli_receives_it() -> Result<()
     let src = Scratch::new("files")?;
     let dst = Scratch::new("files")?;
     // Over the window's streaming threshold (4 MiB), so it takes the stream
-    // path rather than hashing first.
-    let (file, want) = make_random_file(src.path(), 6 << 20)?;
+    // path rather than hashing first. `BITMULE_E2E_BIG_MIB` asks for a size
+    // that matters — a film, not a sample — for the runs done by hand.
+    let mib = big_file_mib();
+    let (file, want) = make_random_file(src.path(), mib << 20)?;
 
     let app = QtApp::start(&qt, &env.server_url, &[("BITMULE_QT_SHARE", file.to_str().unwrap())])?;
     // The link is made before the data is read; that is what "streaming" means.
     app.wait_for("share: streaming", WAIT)
         .await
-        .context("the window did not take the streaming path for a 6 MiB file")?;
+        .with_context(|| format!("the window did not take the streaming path for a {mib} MiB file"))?;
     let link = app.wait_for_link().await.context("the window made no link")?;
     eprintln!("[e2e] the window's link, made before the data was read: {link}");
 
@@ -312,7 +324,9 @@ async fn the_qt_client_streams_a_big_file_and_the_cli_receives_it() -> Result<()
         &env.server_url,
         &["recv", "--out", dst.path().to_str().unwrap(), &link],
     )?;
-    let status = tokio::time::timeout(WAIT, receiver.wait())
+    // A bigger file takes longer: the wait follows the size, at a MiB a second.
+    let wait = WAIT + Duration::from_secs(mib as u64);
+    let status = tokio::time::timeout(wait, receiver.wait())
         .await
         .with_context(|| format!("the CLI never finished\n--- the window said ---\n{}", app.transcript()))??;
     assert!(

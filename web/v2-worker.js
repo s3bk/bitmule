@@ -582,7 +582,7 @@ class Sender {
     } else if (pass === 0) {
       yield* this.cut(this.opts.stream.getReader(), block, true);
     } else {
-      for (let at = 0; at < this.size; at += block) yield this.spool.read(at, Math.min(block, this.size - at));
+      for (let at = 0; at < this.size; at += block) yield await this.spool.read(at, Math.min(block, this.size - at));
     }
   }
 
@@ -1049,7 +1049,7 @@ class Receiver {
       if (this.spool) {
         const CHUNK = 4 * 1024 * 1024;
         for (let at = 0; at < this.spool.length; at += CHUNK) {
-          const piece = this.spool.read(at, Math.min(CHUNK, this.spool.length - at));
+          const piece = await this.spool.read(at, Math.min(CHUNK, this.spool.length - at));
           const complete = this.absorb(incoming.push(piece), incoming);
           this.progress(false);
           if (complete) {
@@ -1117,13 +1117,15 @@ class Receiver {
     const now = Date.now();
     if (!force && now - (this.savedAt || 0) < 2000) return;
     this.savedAt = now;
-    if (this.store && this.store.handle) this.store.flush();
-    this.journal.set({
+    const journal = this.journal.set({
       have: encodeHave(this.have, this.blocks),
       blocks: this.blocks,
       streaming: this.streaming,
       phase: "transfer",
-    }).flush();
+    });
+    // The record follows the blocks: a journal that claimed a block the disk
+    // does not hold would make a resumed job skip it.
+    (this.store ? this.store.flush() : Promise.resolve()).then(() => journal.flush());
   }
 
   /// The direct channel is gone (or has to be given up): what this worker owns
@@ -1237,7 +1239,7 @@ class Receiver {
     const verifier = this.streaming ? this.session.verifier(await this.checksumReady) : this.session.verifier();
     const CHUNK = 1024 * 1024;
     for (let at = 0; at < this.size; at += CHUNK) {
-      verifier.update(this.store.read(at, Math.min(CHUNK, this.size - at)));
+      verifier.update(await this.store.read(at, Math.min(CHUNK, this.size - at)));
     }
     if (!verifier.finish()) throw new Error(this.streaming ? "the data does not match the sender's checksum" : "the data does not match the share link's signature");
     if (this.spool) await this.spool.discard();

@@ -53,7 +53,9 @@ stays responsive; the page only does the UI and WebRTC.
 
 - `v2-worker.js` — one job per worker (send / receive / request): the signaling
   websocket, relay upload and download, reading the file, assembling the
-  received file in OPFS (memory if there is none). The worker is a
+  received file in OPFS (a sync access handle where the worker has one, the
+  async writable otherwise — a `SharedWorker` has no sync handle, and holding
+  a film in the tab's heap is not an option; memory only without OPFS). The worker is a
   `SharedWorker` named after the transfer, so a reload attaches to the job that
   is still running; if the worker itself is gone, the journal it left in OPFS
   (see `opfs.js`) lets the next one carry on where it stopped.
