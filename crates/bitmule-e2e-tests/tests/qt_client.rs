@@ -282,6 +282,149 @@ async fn the_qt_client_shares_and_the_cli_receives() -> Result<()> {
     Ok(())
 }
 
+/// A two-second clip, the way a phone or a camera hands one over: h264 in mp4.
+/// The bytes are nothing in particular; what matters is that it is a video the
+/// client will offer to convert.
+fn make_sample_video(ffmpeg: &Path, dir: &Path) -> Result<PathBuf> {
+    let path = dir.join("clip.mp4");
+    for codec in ["libx264", "mpeg4"] {
+        let status = std::process::Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "testsrc=size=320x240:rate=15:duration=2"])
+            .args(["-c:v", codec, "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+            .arg(&path)
+            .stdin(Stdio::null())
+            .status()
+            .with_context(|| format!("run {}", ffmpeg.display()))?;
+        if status.success() {
+            return Ok(path);
+        }
+    }
+    bail!("this ffmpeg has neither libx264 nor mpeg4: no sample video to make")
+}
+
+/// Whether this machine can convert a video at all, asked the way the client
+/// asks it. `None` is "no ffmpeg that encodes AV1", which skips the video
+/// cases rather than failing them.
+fn video_tool() -> Option<PathBuf> {
+    match bitmule_client_common::video::available() {
+        Some(ffmpeg) => Some(ffmpeg),
+        None => {
+            if std::env::var_os("BITMULE_REQUIRE_VIDEO").is_some() {
+                panic!("no ffmpeg with an AV1 encoder and BITMULE_REQUIRE_VIDEO is set");
+            }
+            eprintln!(
+                "[e2e] skipping the video cases: no ffmpeg that can encode AV1 \
+                 (put one in $BITMULE_TOOLS or on PATH, or set BITMULE_REQUIRE_VIDEO)"
+            );
+            None
+        }
+    }
+}
+
+/// The whole point of the video work: a clip is sent **while the encoder is
+/// still making it**. The link exists long before the last frame is encoded, a
+/// receiver joins and pulls as it is produced, and what lands is AV1 that
+/// ffmpeg can read back — the sender drained its one-shot source without ever
+/// reading it twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_qt_client_sends_a_video_while_it_is_converted() -> Result<()> {
+    let Some(qt) = need_qt()? else { return Ok(()) };
+    let Some(ffmpeg) = video_tool() else { return Ok(()) };
+    let env = Env::bring_up_server_only().await?;
+    let src = Scratch::new("video")?;
+    let dst = Scratch::new("files")?;
+    let clip = make_sample_video(&ffmpeg, src.path())?;
+
+    let app = QtApp::start(
+        &qt,
+        &env.server_url,
+        &[
+            ("BITMULE_QT_SHARE", clip.to_str().unwrap()),
+            ("BITMULE_QT_CONVERT", "while-balanced"),
+        ],
+    )?;
+    app.wait_for("video: converting", WAIT)
+        .await
+        .context("the window never started converting the clip")?;
+    let link = app.wait_for_link().await?;
+    eprintln!("[e2e] the window's link, made before the encode finished: {link}");
+
+    let mut receiver = spawn_cli(
+        &env.server_url,
+        &["recv", "--out", dst.path().to_str().unwrap(), &link],
+    )?;
+    let status = tokio::time::timeout(WAIT, receiver.wait())
+        .await
+        .with_context(|| format!("the CLI never finished\n--- the window said ---\n{}", app.transcript()))??;
+    assert!(
+        status.success(),
+        "the receiver failed: {status}\n--- the window said ---\n{}",
+        app.transcript()
+    );
+
+    let saved = only_file(dst.path())?;
+    let media = bitmule_client_common::video::probe(&ffmpeg, &saved)
+        .with_context(|| format!("probe the arrived file {}", saved.display()))?;
+    assert_eq!(
+        media.video_codec, "av1",
+        "what arrived is {} in {:?}, not AV1: the conversion did not reach the receiver\n--- \
+         the window said ---\n{}",
+        media.video_codec,
+        saved,
+        app.transcript()
+    );
+    assert!(
+        media.duration > 1.0,
+        "the arrived file is only {:.1}s long, so most of the clip never made it",
+        media.duration
+    );
+    Ok(())
+}
+
+/// The other answer to the video card: **as it is**. Nothing is converted, so
+/// what arrives is the clip byte for byte — the case that must keep working
+/// when a person does not want a re-encode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_qt_client_sends_a_video_as_it_is() -> Result<()> {
+    let Some(qt) = need_qt()? else { return Ok(()) };
+    let Some(ffmpeg) = video_tool() else { return Ok(()) };
+    let env = Env::bring_up_server_only().await?;
+    let src = Scratch::new("video")?;
+    let dst = Scratch::new("files")?;
+    let clip = make_sample_video(&ffmpeg, src.path())?;
+    let want = sha256_file(&clip)?;
+
+    let app = QtApp::start(
+        &qt,
+        &env.server_url,
+        &[
+            ("BITMULE_QT_SHARE", clip.to_str().unwrap()),
+            ("BITMULE_QT_CONVERT", "as-is"),
+        ],
+    )?;
+    let link = app.wait_for_link().await?;
+
+    let mut receiver = spawn_cli(
+        &env.server_url,
+        &["recv", "--out", dst.path().to_str().unwrap(), &link],
+    )?;
+    let status = tokio::time::timeout(WAIT, receiver.wait())
+        .await
+        .with_context(|| format!("the CLI never finished\n--- the window said ---\n{}", app.transcript()))??;
+    assert!(
+        status.success(),
+        "the receiver failed: {status}\n--- the window said ---\n{}",
+        app.transcript()
+    );
+    assert_eq!(
+        sha256_file(&only_file(dst.path())?)?,
+        want,
+        "the video arrived changed: 'as it is' must not convert"
+    );
+    Ok(())
+}
+
 /// The same link, spelled the way a person is handed it and pastes it back:
 /// on the frozen short host, which serves pages and no room.
 fn as_printed_link(link: &str) -> String {

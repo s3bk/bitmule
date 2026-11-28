@@ -11,6 +11,9 @@ description = "End-to-end tests: all combinations of CLI and web-interface sende
 
 [dev-dependencies]
 anyhow = "1"
+# The video cases ask the client's own question — "can this machine convert a
+# video at all?" — instead of guessing at the ffmpeg on the test box.
+bitmule-client-common = { path = "../bitmule-client-common" }
 libc = "0.2"
 rand = "0.8"
 serde_json = "1"
