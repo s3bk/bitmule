@@ -1056,10 +1056,11 @@ ApplicationWindow {
                 Label {
                     Layout.fillWidth: true
                     visible: api.converting.length === 0
-                    text: "Convert it first, or send it now?"
+                    text: "Convert it first, send it now, or convert while sending?"
                     color: theme.fg
                     font.pixelSize: 15
                     font.bold: true
+                    wrapMode: Text.Wrap
                 }
                 Label {
                     Layout.fillWidth: true
@@ -1088,6 +1089,30 @@ ApplicationWindow {
                         text: "Convert first — " + modelData.label
                         onClicked: api.decide_video(modelData.key)
                     }
+                }
+                Repeater {
+                    model: api.converting.length === 0 ? videoCard.videoOffer.profiles || [] : []
+                    delegate: Button {
+                        Layout.fillWidth: true
+                        text: "Send while converting — " + modelData.label
+                        onClicked: api.decide_video("while-" + modelData.key)
+                    }
+                }
+                Label {
+                    Layout.fillWidth: true
+                    visible: api.converting.length === 0
+                    text: "Sent while converting, the link is there at once and the film arrives as it is re-encoded: the other side "
+                        + "can start watching the beginning while the encoder is still on the middle. Slower to finish than sending it as it is."
+                    color: theme.fgMuted
+                    font.pixelSize: 11
+                    wrapMode: Text.Wrap
+                }
+                CheckBox {
+                    Layout.fillWidth: true
+                    visible: api.converting.length === 0
+                    checked: true
+                    text: "Keep the converted file (lets a later receiver get it too)"
+                    onCheckedChanged: api.set_keep_converted(checked)
                 }
                 Button {
                     Layout.fillWidth: true

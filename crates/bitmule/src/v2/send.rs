@@ -5,7 +5,7 @@
 //! upload worker for all receivers, fountain coded) and a WebRTC data channel
 //! (a worker of its own per receiver, plus one that reads ranges for it).
 
-use std::{collections::{HashMap, HashSet}, future::Future, pin::Pin, sync::{Arc, Mutex}};
+use std::{collections::{HashMap, HashSet}, future::Future, path::PathBuf, pin::Pin, sync::{Arc, Mutex}};
 
 use anyhow::{Result, bail, ensure};
 use bitmule_client_common::{blockio::{RangeData, read_blocks, read_ranges}, fountain, transfer::Transfer};
@@ -434,6 +434,11 @@ pub enum StreamSource {
     /// Can be read once (a pipe). What is read is kept in a temporary file,
     /// which then serves the later passes.
     OneShot(Mutex<Option<Reader>>),
+    /// A pipe read once, kept in the file at this path instead of a temporary
+    /// one. The file outlives the transfer, so a receiver that connects later
+    /// is served from it — and so is the person who sent it: a converter's
+    /// output is a file they can keep.
+    OneShotKeeping(Mutex<Option<Reader>>, PathBuf),
 }
 
 impl StreamSource {
@@ -447,6 +452,14 @@ impl StreamSource {
 
     pub fn one_shot(reader: impl AsyncRead + Send + Unpin + 'static) -> Self {
         StreamSource::OneShot(Mutex::new(Some(Box::new(reader))))
+    }
+
+    /// A pipe whose bytes are also kept in the file at `path`: the later
+    /// passes read it from there, and the file is still there when the
+    /// transfer is over, so a second receiver can be served from it and the
+    /// sender has something to keep.
+    pub fn one_shot_keeping(reader: impl AsyncRead + Send + Unpin + 'static, path: impl Into<PathBuf>) -> Self {
+        StreamSource::OneShotKeeping(Mutex::new(Some(Box::new(reader))), path.into())
     }
 }
 
@@ -484,7 +497,7 @@ pub struct StreamContext {
     info: StreamInfo,
     source: StreamSource,
     /// Backs a one-shot source (kept while the transfer runs).
-    spool: Option<tempfile::NamedTempFile>,
+    spool: Option<Spool>,
     finished: watch::Sender<Option<Arc<Finished>>>,
     /// Set when the upload failed (say, the source changed between passes).
     failed: watch::Sender<Option<String>>,
@@ -520,7 +533,8 @@ impl StreamContext {
         events: OnSendEvent,
     ) -> Result<Self> {
         let spool = match &source {
-            StreamSource::OneShot(_) => Some(tempfile::NamedTempFile::new()?),
+            StreamSource::OneShot(_) => Some(Spool::temporary()?),
+            StreamSource::OneShotKeeping(_, path) => Some(Spool::keeping(path.clone())?),
             StreamSource::Restartable(_) => None,
         };
         Ok(StreamContext {
@@ -594,13 +608,42 @@ impl StreamContext {
     async fn open(&self, pass: u32) -> std::io::Result<Reader> {
         match &self.source {
             StreamSource::Restartable(open) => open().await,
-            StreamSource::OneShot(reader) if pass == 0 => reader
+            StreamSource::OneShot(reader) | StreamSource::OneShotKeeping(reader, _) if pass == 0 => reader
                 .lock()
                 .unwrap()
                 .take()
                 .ok_or_else(|| std::io::Error::other("a one-shot source can only be read once")),
-            StreamSource::OneShot(_) => Ok(Box::new(tokio::fs::File::open(self.spool.as_ref().expect("one-shot sources have a spool").path()).await?)),
+            StreamSource::OneShot(_) | StreamSource::OneShotKeeping(..) => {
+                let spool = self.spool.as_ref().expect("one-shot sources have a spool");
+                Ok(Box::new(tokio::fs::File::open(&spool.path).await?))
+            }
         }
+    }
+}
+
+/// What a one-shot source was read into: every later pass reads it back from
+/// here, and a receiver that arrives late is served from the relay copy of it.
+struct Spool {
+    /// The writing half, held for the whole first pass.
+    file: std::fs::File,
+    path: PathBuf,
+    /// Held only for a temporary spool: dropping it removes the file.
+    _temp: Option<tempfile::NamedTempFile>,
+}
+
+impl Spool {
+    /// A spool nobody asked to keep: it goes when the transfer does.
+    fn temporary() -> std::io::Result<Self> {
+        let temp = tempfile::NamedTempFile::new()?;
+        let file = temp.as_file().try_clone()?;
+        let path = temp.path().to_path_buf();
+        Ok(Spool { file, path, _temp: Some(temp) })
+    }
+
+    /// A spool at a path of the caller's choosing, left behind afterwards.
+    fn keeping(path: PathBuf) -> std::io::Result<Self> {
+        let file = std::fs::File::create(&path)?;
+        Ok(Spool { file, path, _temp: None })
     }
 }
 
@@ -731,28 +774,41 @@ async fn stream_upload(ctx: &StreamContext) -> Result<()> {
     let encoder = Arc::new(fountain::Encoder::new());
     let parallel = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
     let spool = match &ctx.spool {
-        Some(file) => Some(Arc::new(file.as_file().try_clone()?)),
+        Some(spool) => Some(Arc::new(spool.file.try_clone()?)),
         None => None,
     };
 
-    let mut hasher = Some(CommitmentHasher::new());
-    let mut size = 0u64;
+    // A restarted upload — a receiver that arrived after the first pass, or
+    // one that has been waiting since — does not read the source again: the
+    // relay holds all of it, and the first pass is what said what the data
+    // is. What is left for the upload to do is answer questions about blocks
+    // that did not decode, and those come from the spool or the source.
+    let resumed = ctx.finished.borrow().clone();
+    let mut hasher = if resumed.is_some() { None } else { Some(CommitmentHasher::new()) };
+    let mut size = resumed.as_ref().map_or(0, |done| done.manifest.transfer_size);
     // The hash of every block as coded, noted on the first pass and held to on
     // the others. A repair symbol of a pass is made from the block read again
     // and encrypted under the same key and nonce as before: if the source gave
     // other bytes this time, the two encryptions would give away the XOR of
     // the two plaintexts (and the authentication key). So any change is fatal.
-    let hashes: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let hashes: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(
+        resumed.as_ref().map(|done| done.manifest.block_hashes.clone()).unwrap_or_default(),
+    ));
     // The first pass codes the whole data once. After that the relay holds all
     // of it and every receiver reads it at its own pace: there is nothing to
     // code unless a receiver says a block did not decode. So a later pass codes
     // only the blocks that were asked for, and the upload ends as soon as
     // nobody is left to ask — when the last missing block has been sent.
-    let mut pass = 0u32;
+    let mut pass = if resumed.is_some() { 1 } else { 0 };
     let mut told_bytes = 0u64;
     loop {
         if !ctx.served() {
             return Ok(()); // the last receiver has gone
+        }
+        // nothing to code again and nobody to ask: with the first pass done,
+        // the upload has nothing to do until a receiver says a block is missing
+        if pass > 0 && resumed.is_some() && size == 0 {
+            return Ok(());
         }
         let wanted: Option<HashSet<u32>> = if pass == 0 {
             None

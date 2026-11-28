@@ -127,34 +127,28 @@ impl SendUpdate {
 /// transfer.
 type SendReport = std::sync::Arc<dyn Fn(SendUpdate) + Send + Sync>;
 
-/// Prepare a bitmule share from `files` and spawn the send task in the
-/// background. Returns the share URL as soon as the session exists (the data
-/// is hashed for the link's signature first); the transfer keeps running in
-/// a detached tokio task until the receivers that connected are done.
-///
-/// One file is sent as it is; several files, or a directory, go as a zip the
-/// builder makes. v2 has no "keep the link live for more receivers" mode, so
-/// the old multi-send option no longer does anything.
-///
-/// Several shares can run at once: nothing here is shared between calls but
-/// the host, so a second one gets its own session and its own link.
-///
-/// Every stage says so on stderr and through `report`: the window used to
-/// show only "Preparing…", and a phase that takes minutes (hashing a big
-/// file, zipping a directory, the server's proof of work) has to be
-/// distinguishable from a hang.
-async fn share(
-    files: Vec<PathBuf>,
-    report: SendReport,
-    mut stop: tokio::sync::oneshot::Receiver<()>,
-) -> Result<Url, String> {
-    use bitmule::v2::{self, Options, Server, StreamInfo, StreamSource};
-    use bitmule_client_common::transfer::{Storage, Transfer, TransferBuilder};
-    use bitmule_core::protocol::websocket::TransferManifest;
+/// What a send will transfer once its session exists: data already hashed
+/// and packed, or a source read while the transfer runs — a file, or the pipe
+/// an encoder is writing a converted video into.
+enum ShareJob {
+    Known(
+        bitmule_core::protocol::websocket::TransferManifest,
+        bitmule_client_common::transfer::Transfer,
+    ),
+    Stream(bitmule::v2::StreamInfo, bitmule::v2::StreamSource),
+}
 
-    // The host the app shares through: bitmule.net unless `BITMULE_SERVER`
-    // says otherwise (see `share_server`).
-    let server_url = share_server();
+/// Everything a send needs from the paths the person picked: data hashed and
+/// packed into a transfer, or a source streamed as it is read. The one case
+/// it does not cover is a stream that is still being produced — an encoder
+/// writing into a pipe — because whoever started the encoder has built that
+/// job already (see [`share`]).
+///
+/// Every stage says so on stderr and through `report`: hashing a big file or
+/// building a zip takes minutes, and has to be distinguishable from a hang.
+async fn prepare_job(files: &[PathBuf], report: &SendReport) -> Result<ShareJob, String> {
+    use bitmule::v2::{self, StreamInfo, StreamSource};
+    use bitmule_client_common::transfer::{Storage, TransferBuilder};
 
     if files.is_empty() {
         return Err("no file selected".into());
@@ -163,7 +157,7 @@ async fn share(
     log(format!("share: {} path(s) selected", files.len()));
     let mut builder = TransferBuilder::new();
     let mut total_bytes = 0u64;
-    for path in &files {
+    for path in files {
         match tokio::fs::metadata(path).await {
             Ok(md) if md.is_file() => {
                 log(format!("  file {} ({} bytes)", path.display(), md.len()));
@@ -229,11 +223,6 @@ async fn share(
     // fix. `BITMULE_STREAM=0` remains as a way to force the prepared path.)
     let may_stream = std::env::var_os("BITMULE_STREAM").is_none_or(|v| v != "0");
 
-    enum Job {
-        Known(TransferManifest, Transfer),
-        Stream(StreamInfo, StreamSource),
-    }
-
     let phase = Phase::start("preparing the data");
     let job = if may_stream && !zipped && total_bytes > STREAM_ABOVE {
         let path = files[0].clone();
@@ -254,7 +243,7 @@ async fn share(
                 tokio::fs::File::open(&path).await.map(|f| Box::new(f) as v2::Reader)
             })
         });
-        Job::Stream(info, source)
+        ShareJob::Stream(info, source)
     } else {
         // hashes the data for the link's signature (and builds the zip, if any)
         report(SendUpdate { size: Some(total_bytes), ..SendUpdate::phase("hashing the data for the link signature") });
@@ -262,11 +251,53 @@ async fn share(
         match builder.commit_async().await {
             Ok((manifest, transfer)) => {
                 log("share: hashed, the data is ready to send");
-                Job::Known(manifest, transfer)
+                ShareJob::Known(manifest, transfer)
             }
             Err(e) => return Err(format!("prepare: {e:#}")),
         }
     };
+    Ok(job)
+}
+
+/// Make a bitmule share from `files` — or from a [`ShareJob`] made elsewhere,
+/// such as a stream an encoder is still writing into — and spawn the send task
+/// in the background. Returns the share URL as soon as the session exists (the
+/// data is hashed for the link's signature first); the transfer keeps running
+/// in a detached tokio task until the receivers that connected are done.
+///
+/// One file is sent as it is; several files, or a directory, go as a zip the
+/// builder makes. A file big enough to be worth it is streamed: the link
+/// exists before a byte of it has been read.
+///
+/// Several shares can run at once: nothing here is shared between calls but
+/// the host, so a second one gets its own session and its own link.
+///
+/// Every stage says so on stderr and through `report`: the window used to
+/// show only "Preparing…", and a phase that takes minutes (hashing a big
+/// file, zipping a directory, the server's proof of work) has to be
+/// distinguishable from a hang.
+async fn share(
+    files: Vec<PathBuf>,
+    prepared: Option<ShareJob>,
+    report: SendReport,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) -> Result<Url, String> {
+    use bitmule::v2::{self, Options, Server};
+
+    // The host the app shares through: bitmule.net unless `BITMULE_SERVER`
+    // says otherwise (see `share_server`).
+    let server_url = share_server();
+    if files.is_empty() {
+        return Err("no file selected".into());
+    }
+    let job = match prepared {
+        Some(job) => {
+            log("share: the data is already on its way (the caller made the job)");
+            job
+        }
+        None => prepare_job(&files, &report).await?,
+    };
+    let phase = Phase::start("starting the session");
 
     let server = Server::parse(&server_url);
     let (link_tx, link_rx) = tokio::sync::oneshot::channel::<String>();
@@ -329,10 +360,10 @@ async fn share(
         let options = Options { keep_open: true, ..Options::default() };
         let running = async move {
             match job {
-                Job::Known(manifest, transfer) => {
+                ShareJob::Known(manifest, transfer) => {
                     v2::run_send_events(&server, manifest, transfer, options, on_link, on_event).await
                 }
-                Job::Stream(info, source) => {
+                ShareJob::Stream(info, source) => {
                     v2::run_send_stream(&server, info, source, options, on_link, on_event).await
                 }
             }
@@ -456,6 +487,11 @@ struct UploaderApi {
     /// half-written output removed, and the share starts from the original
     /// bytes. The person asked for it now instead.
     convert_cancel: Arc<AtomicBool>,
+    /// Set when the person does not want the converted file kept. A conversion
+    /// done while sending writes its output to a file as well as to the pipe,
+    /// because that file is what serves a receiver who arrives after the
+    /// encoder is finished (see `share_while_converting`). Default: keep it.
+    discard_converted: bool,
 
     // Invokable methods from QML
     add_files: qt_method!(fn(&mut self, urls: QVariantList)),
@@ -470,6 +506,10 @@ struct UploaderApi {
     /// Give up on the conversion and send the file as it is, now: the encoder
     /// is killed and the share starts from the original bytes.
     cancel_conversion: qt_method!(fn(&mut self)),
+    /// Whether a conversion done while sending also leaves the converted file
+    /// on disk (true, the default) — what a receiver arriving after the
+    /// encoder finished still gets served from.
+    set_keep_converted: qt_method!(fn(&mut self, keep: bool)),
     /// Copy the current share_url to the system clipboard. QML calls
     /// this from a Copy button; it also fires automatically inside
     /// trigger_share the moment the URL is produced.
@@ -595,6 +635,15 @@ impl UploaderApi {
         if paths.is_empty() {
             return;
         }
+        // "while-<profile>": send it as it is converted, rather than waiting
+        // for the file to be finished first.
+        if let Some(key) = mode.strip_prefix("while-") {
+            match video::Profile::parse(key) {
+                Some(profile) => self.share_while_converting(paths, profile),
+                None => self.begin_share(paths),
+            }
+            return;
+        }
         let Some(profile) = video::Profile::parse(&mode) else {
             self.begin_share(paths); // "as-is", or a mode this build does not know
             return;
@@ -647,7 +696,7 @@ impl UploaderApi {
             let out_path = out.clone();
             let done = async {
                 let media = video::probe(&ffmpeg, &input)?;
-                let encoders = video::encoders(&ffmpeg)?;
+                let encoders = video::usable(&ffmpeg)?;
                 let video::Plan::Convert { args, out: to } =
                     video::plan(&input, &media, profile, &encoders, out.clone())
                 else {
@@ -712,7 +761,116 @@ impl UploaderApi {
         self.begin_share(paths);
     }
 
+    fn set_keep_converted(&mut self, keep: bool) {
+        self.discard_converted = !keep;
+        log(format!(
+            "video: a conversion done while sending is {}",
+            if keep { "kept on disk" } else { "not kept" }
+        ));
+    }
+
+    /// Send a video as it is converted: ffmpeg writes a fragmented MP4 into a
+    /// pipe, the transfer reads that pipe, and the link exists before the
+    /// first fragment does. Nothing is hashed up front and the length is not
+    /// known, so the send is a stream — and a receiver can play the opening
+    /// of the film while the encoder is still working on the middle of it.
+    ///
+    /// What is read from the pipe is also written to a file (unless the person
+    /// turned that off): that file is what serves a receiver who arrives after
+    /// the encoder is done, when the pipe itself is long gone.
+    fn share_while_converting(&mut self, paths: Vec<PathBuf>, profile: video::Profile) {
+        let Some(ffmpeg) = video::available() else {
+            self.begin_share(paths);
+            return;
+        };
+        let input = paths[0].clone();
+        let stem = input
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "video".into());
+        let name = format!("{stem}.av1.mp4");
+        let keep = (!self.discard_converted).then(|| keep_path_for(&input));
+        log(format!("video: converting {name} ({}) while it is sent", profile.label()));
+        if let Some(path) = &keep {
+            log(format!("video: the converted file is kept at {}", path.display()));
+        }
+        let keep_for_task = keep.clone();
+        let qpointer = QPointer::from(&*self);
+
+        qmetaobject::future::execute_async(async move {
+            // Progress is only the log here: the send's own row in the Active
+            // tab shows what has gone out, and the encoder running ahead of it
+            // is the point.
+            let mut stepped = 0u32;
+            let progress = move |done: f64| {
+                let pct = ((done * 10.0).floor() as u32) * 10;
+                if pct > stepped {
+                    stepped = pct;
+                    log(format!("video: encoding {pct}%"));
+                }
+            };
+            let started = async {
+                let media = video::probe(&ffmpeg, &input)?;
+                let encoders = video::usable(&ffmpeg)?;
+                let args = video::stream_args(&input, &media, profile, &encoders);
+                video::spawn_stream(&ffmpeg, &args, media.duration, progress)
+            }
+            .await;
+            let mut streaming = match started {
+                Ok(streaming) => streaming,
+                Err(e) => {
+                    log(format!("video: not converted: {e:#}"));
+                    if let Some(api) = qpointer.as_pinned() {
+                        let mut a = api.borrow_mut();
+                        a.share_error = QString::from(format!(
+                            "could not convert the video ({e:#}); sending it as it is"
+                        ));
+                        a.share_error_changed();
+                        a.begin_share(vec![input]);
+                    }
+                    return;
+                }
+            };
+            let Some(pipe) = streaming.output() else {
+                log("video: the encoder gave no output");
+                return;
+            };
+            let info = bitmule::v2::StreamInfo {
+                typ: bitmule_core::protocol::websocket::TransferType::SingleFile { compression: None },
+                name: Some(name.clone()),
+                size_hint: None,
+            };
+            let source = match &keep_for_task {
+                Some(path) => bitmule::v2::StreamSource::one_shot_keeping(pipe, path.clone()),
+                None => bitmule::v2::StreamSource::one_shot(pipe),
+            };
+            if let Some(api) = qpointer.as_pinned() {
+                let mut a = api.borrow_mut();
+                a.start_share(
+                    vec![input.clone()],
+                    Some(ShareJob::Stream(info, source)),
+                    Some((name.clone(), 0)),
+                );
+            }
+            // The encoder runs until it is done, or until the transfer closes
+            // the pipe (a stop, or every receiver gone). Either way it is
+            // reaped here, and its last words go to the log.
+            match streaming.finish().await {
+                Ok(()) => log("video: the conversion finished; the send has all of it"),
+                Err(e) => log(format!("video: the conversion ended early: {e:#}")),
+            }
+        });
+    }
+
     fn begin_share(&mut self, paths: Vec<PathBuf>) {
+        self.start_share(paths, None, None);
+    }
+
+    /// Start a send whose data is already decided: a [`ShareJob`] made outside
+    /// `share` (the pipe an encoder is writing into), with the name and size
+    /// the Active list should show for it — a pipe has no length yet, so the
+    /// size is only what the sender guesses until the manifest follows.
+    fn start_share(&mut self, paths: Vec<PathBuf>, prepared: Option<ShareJob>, row: Option<(String, u64)>) {
         log(format!("share: {} path(s) to send", paths.len()));
         if paths.len() == 1 {
             log(format!("share: {}", paths[0].display()));
@@ -726,7 +884,7 @@ impl UploaderApi {
             *next += 1;
             *next
         };
-        let (name, size) = describe_selection(&paths);
+        let (name, size) = row.unwrap_or_else(|| describe_selection(&paths));
         {
             let mut list = self.send_state.lock().unwrap();
             list.push(SendEntry {
@@ -810,7 +968,7 @@ impl UploaderApi {
         qmetaobject::future::execute_async(async move {
             // A preparing send keeps the Send tab's hint up until it has a
             // link; the check is on this send, not on the last one.
-            let result = share(paths, report_bg, stop_rx).await;
+            let result = share(paths, prepared, report_bg, stop_rx).await;
             match result {
                 Ok(url) => link_ui(url.to_string()),
                 Err(e) => {
@@ -1324,6 +1482,26 @@ fn describe_selection(paths: &[PathBuf]) -> (String, u64) {
         many => format!("{} items", many.len()),
     };
     (name, bytes)
+}
+
+/// Where a conversion done while sending leaves its file: beside the source,
+/// under a name that says what it is. If that name is taken (an earlier
+/// conversion) or the folder is not writable, the temp directory is used —
+/// nothing that already exists is ever overwritten.
+fn keep_path_for(input: &Path) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "video".into());
+    let name = format!("{stem}.av1.mp4");
+    if let Some(dir) = input.parent() {
+        let beside = dir.join(&name);
+        let writable = std::fs::metadata(dir).map(|md| !md.permissions().readonly()).unwrap_or(false);
+        if writable && !beside.exists() {
+            return beside;
+        }
+    }
+    std::env::temp_dir().join(name)
 }
 
 /// Whether this selection is a video that would have to be converted, as the

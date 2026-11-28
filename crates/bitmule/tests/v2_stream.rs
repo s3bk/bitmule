@@ -168,6 +168,51 @@ async fn the_sender_hears_about_the_receiver() {
 }
 
 #[tokio::test]
+async fn a_kept_pipe_leaves_its_bytes_on_disk_for_the_next_receiver() {
+    let server = start_server().await;
+    let data = payload(BLOCK_PLAIN * 2 + 99);
+    let dir = tempfile::tempdir().unwrap();
+    let kept = dir.path().join("converted.mp4");
+    // A producer still working while the file it feeds grows beside it: the
+    // same thing a conversion read as it is made does.
+    let source = {
+        let (data, kept) = (data.clone(), kept.clone());
+        let (mut writer, reader) = tokio::io::duplex(256 * 1024);
+        tokio::spawn(async move {
+            for chunk in data.chunks(300_000) {
+                if writer.write_all(chunk).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        StreamSource::one_shot_keeping(reader, kept)
+    };
+    let options = Options { keep_open: true, ..RELAY };
+    let (link, sender) = start_sender(&server, source, "kept.mp4", options, no_events());
+    let link = link.await.unwrap();
+
+    // two receivers at once: the second catches up from the relay, and both
+    // are served the data that was read from the pipe once
+    let first = {
+        let (server, link) = (server.clone(), link.clone());
+        tokio::spawn(async move { receive(&server, &link, options).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second = {
+        let (server, link) = (server.clone(), link.clone());
+        tokio::spawn(async move { receive(&server, &link, options).await })
+    };
+    for receiver in [first, second] {
+        let (_, got) = receiver.await.unwrap().unwrap();
+        assert_eq!(got, data);
+    }
+    // what was read from the pipe is a file of its own now, whole
+    assert_eq!(std::fs::read(&kept).unwrap(), data, "the kept file holds the whole data");
+    sender.abort();
+}
+
+#[tokio::test]
 async fn a_stream_needs_the_relay() {
     let server = start_server().await;
     let webrtc_only = Options { webrtc: true, relay: false, udp: false, keep_open: false };

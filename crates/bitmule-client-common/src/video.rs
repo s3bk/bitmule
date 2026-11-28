@@ -112,6 +112,46 @@ pub fn available() -> Option<PathBuf> {
     ok.then_some(ffmpeg)
 }
 
+/// What this ffmpeg can encode *here and now*: a hardware encoder is in the
+/// build long before it can reach a GPU, and a machine without one builds
+/// ffmpeg with nvenc all the same. Naming an encoder that then refuses is a
+/// conversion that fails, so each one is tried once on a tiny clip and dropped
+/// if it does not answer. Software SVT-AV1 is taken from the build, as it needs
+/// nothing but the CPU.
+///
+/// The answer is the same for the life of the process (one ffmpeg, one
+/// machine), so the probe is made once.
+pub fn usable(ffmpeg: &Path) -> Result<Encoders> {
+    static USABLE: std::sync::OnceLock<Encoders> = std::sync::OnceLock::new();
+    if let Some(known) = USABLE.get() {
+        return Ok(*known);
+    }
+    let mut enc = encoders(ffmpeg)?;
+    enc.nvenc = enc.nvenc && tries(ffmpeg, "av1_nvenc");
+    enc.qsv = enc.qsv && tries(ffmpeg, "av1_qsv");
+    enc.amf = enc.amf && tries(ffmpeg, "av1_amf");
+    if !enc.any() {
+        bail!("this ffmpeg cannot encode AV1 (no libsvtav1, no working hardware encoder)");
+    }
+    let _ = USABLE.set(enc);
+    Ok(enc)
+}
+
+/// Encode a fifth of a second of colour with `name`, into nothing: whether the
+/// encoder opens at all.
+fn tries(ffmpeg: &Path, name: &str) -> bool {
+    std::process::Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi"])
+        .args(["-i", "color=size=64x64:rate=10:duration=0.2"])
+        .args(["-c:v", name, "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 /// The parts of a file that decide what to do with it.
 #[derive(Clone, Debug)]
 pub struct Media {
@@ -262,12 +302,10 @@ pub fn encoder_args(profile: Profile, encoders: &Encoders) -> Vec<String> {
     }
 }
 
-/// Decide what to do with `input`, converting into `out` if it has to be
-/// converted. `out` is only used for a conversion.
-pub fn plan(input: &Path, media: &Media, profile: Profile, encoders: &Encoders, out: PathBuf) -> Plan {
-    if media.is_playable_av1() {
-        return Plan::AsIs;
-    }
+/// Everything before the output: the input, what of it is kept, and how it is
+/// encoded. What the output is (a faststart file, a fragmented stream) comes
+/// after it.
+fn encode_args(input: &Path, media: &Media, profile: Profile, encoders: &Encoders) -> Vec<String> {
     let mut args: Vec<String> = vec!["-hide_banner".into(), "-nostdin".into(), "-y".into(), "-i".into()];
     args.push(input.display().to_string());
     // the picture, and only the picture (a subtitle track or a cover picture
@@ -282,6 +320,16 @@ pub fn plan(input: &Path, media: &Media, profile: Profile, encoders: &Encoders, 
         Some(_) => args.extend(["-c:a", "aac", "-b:a", "160k"].map(String::from)),
         None => args.extend(["-an"].map(String::from)),
     }
+    args
+}
+
+/// Decide what to do with `input`, converting into `out` if it has to be
+/// converted. `out` is only used for a conversion.
+pub fn plan(input: &Path, media: &Media, profile: Profile, encoders: &Encoders, out: PathBuf) -> Plan {
+    if media.is_playable_av1() {
+        return Plan::AsIs;
+    }
+    let mut args = encode_args(input, media, profile, encoders);
     // a faststart MP4 puts its index at the front, so a page can start playing
     // from the first block instead of waiting for the last
     args.extend(["-movflags", "+faststart", "-f", "mp4"].map(String::from));
@@ -290,6 +338,127 @@ pub fn plan(input: &Path, media: &Media, profile: Profile, encoders: &Encoders, 
     args.push("-nostats".into());
     args.push(out.display().to_string());
     Plan::Convert { out, args }
+}
+
+/// The command line for a conversion whose output is read as it is produced.
+///
+/// The difference from [`plan`] is where the bytes go: a *fragmented* MP4 on
+/// stdout instead of a finished file. Every fragment stands on its own and the
+/// index is emptied at the front, so a receiver can start playing the opening
+/// seconds while the encoder is still working on the middle of the film — and
+/// the share's link can exist before a single byte has been encoded.
+///
+/// Progress and errors share stderr here (stdout is the picture), so
+/// [`spawn_stream`] separates ffmpeg's `out_time_us=` lines from the rest.
+pub fn stream_args(input: &Path, media: &Media, profile: Profile, encoders: &Encoders) -> Vec<String> {
+    let mut args = encode_args(input, media, profile, encoders);
+    args.extend(
+        ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4"].map(String::from),
+    );
+    args.extend(["-progress", "pipe:2", "-nostats"].map(String::from));
+    args.push("pipe:1".into());
+    args
+}
+
+/// A conversion running into a pipe: [`stream_args`], started.
+///
+/// The caller reads [`output`](Streaming::output) as a source for the transfer
+/// and keeps this handle until it is done, then calls [`finish`](Streaming::finish)
+/// — or [`stop`](Streaming::stop) to give up, which kills the encoder.
+pub struct Streaming {
+    child: tokio::process::Child,
+    output: Option<tokio::process::ChildStdout>,
+    errors: tokio::task::JoinHandle<String>,
+}
+
+impl Streaming {
+    /// The pipe carrying the fragmented MP4. Can be taken once; the caller
+    /// feeds it to the sender (and may keep what it reads on disk).
+    pub fn output(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.output.take()
+    }
+
+    /// Give up on the conversion: the encoder dies where it stands. Reaped by
+    /// [`finish`](Streaming::finish), so call that afterwards.
+    pub fn stop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+
+    /// Wait for the encoder and report how it ended. A failure carries the
+    /// last few lines of its complaints, which is all that is useful.
+    pub async fn finish(mut self) -> Result<()> {
+        let status = self.child.wait().await?;
+        let tail = self.errors.await.unwrap_or_default();
+        if !status.success() {
+            bail!("ffmpeg failed ({}): {}", status, tail.trim());
+        }
+        Ok(())
+    }
+}
+
+/// Start [`stream_args`] running. `progress` is called with the fraction done
+/// as ffmpeg reports it, from the task that watches its stderr.
+pub fn spawn_stream<F>(
+    ffmpeg: &Path,
+    args: &[String],
+    duration: f64,
+    mut progress: F,
+) -> Result<Streaming>
+where
+    F: FnMut(f64) + Send + 'static,
+{
+    let mut child = tokio::process::Command::new(ffmpeg)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("running {}", ffmpeg.display()))?;
+    let output = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
+    let errors = tokio::spawn(async move {
+        let mut tail: Vec<String> = Vec::new();
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(us) = out_time_us(&line) {
+                if let Some(done) = fraction(us, duration) {
+                    progress(done);
+                }
+                continue;
+            }
+            // the rest of ffmpeg's progress report is noise in a log that may
+            // have to be read to find out why it failed
+            if is_progress_line(&line) {
+                continue;
+            }
+            tail.push(line);
+            if tail.len() > 12 {
+                tail.remove(0);
+            }
+        }
+        tail.join("\n")
+    });
+    Ok(Streaming { child, output: Some(output), errors })
+}
+
+/// `out_time_us=1234567` — how far ffmpeg has got, in microseconds.
+fn out_time_us(line: &str) -> Option<f64> {
+    line.strip_prefix("out_time_us=")?.trim().parse::<f64>().ok()
+}
+
+/// A line of ffmpeg's `-progress` report: useful as a number, useless as an
+/// error message.
+fn is_progress_line(line: &str) -> bool {
+    const KEYS: [&str; 9] = [
+        "fps=", "stream_", "bitrate=", "total_size=", "out_time", "dup_frames=", "drop_frames=",
+        "speed=", "progress=",
+    ];
+    KEYS.iter().any(|key| line.starts_with(key))
+}
+
+/// That, as a fraction of a source of `duration` seconds.
+fn fraction(us: f64, duration: f64) -> Option<f64> {
+    (duration > 0.0).then(|| (us / 1_000_000.0 / duration).clamp(0.0, 1.0))
 }
 
 /// Run a conversion, calling `progress` with the fraction done (0..1) as
@@ -348,11 +517,9 @@ where
             bail!("the conversion was cancelled");
         }
         // `out_time_us=1234567` and `progress=continue|end`
-        if let Some(value) = line.strip_prefix("out_time_us=") {
-            if duration > 0.0 {
-                if let Ok(us) = value.trim().parse::<f64>() {
-                    progress((us / 1_000_000.0 / duration).clamp(0.0, 1.0));
-                }
+        if let Some(us) = out_time_us(&line) {
+            if let Some(done) = fraction(us, duration) {
+                progress(done);
             }
         }
     }
@@ -376,8 +543,8 @@ mod tests {
 
     fn ffmpeg() -> Option<PathBuf> {
         let p = crate::sidecar::find(crate::sidecar::Tool::Ffmpeg)?;
-        let enc = encoders(&p).ok()?;
-        enc.svt_av1.then_some(p)
+        let enc = usable(&p).ok()?;
+        enc.any().then_some(p)
     }
 
     /// A one-second test clip, encoded with whatever this ffmpeg has for h264.
@@ -465,7 +632,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bitmule-video-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let input = sample(&dir, "sample.mp4");
-        let enc = encoders(&ffmpeg).unwrap();
+        let enc = usable(&ffmpeg).unwrap();
         let media = probe(&ffmpeg, &input).unwrap();
         assert_eq!(media.video_codec, "h264");
         assert_eq!((media.width, media.height), (160, 120));
@@ -481,6 +648,63 @@ mod tests {
         let after = probe(&ffmpeg, &out).unwrap();
         assert_eq!(after.video_codec, "av1", "the output is AV1");
         assert!(after.is_playable_av1(), "{after:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_streaming_conversion_writes_its_progress_to_stderr_and_its_data_to_stdout() {
+        let encoders = Encoders { svt_av1: true, ..Default::default() };
+        let media = Media {
+            video_codec: "h264".into(),
+            width: 640,
+            height: 480,
+            pix_fmt: Some("yuv420p".into()),
+            audio_codec: None,
+            duration: 2.0,
+        };
+        let args = stream_args(Path::new("in.mkv"), &media, Profile::Balanced, &encoders);
+        let joined = args.join(" ");
+        assert!(joined.contains("-movflags +frag_keyframe+empty_moov+default_base_moof"), "{joined}");
+        assert!(joined.ends_with("-nostats pipe:1"), "{joined}");
+        assert!(!joined.contains("+faststart"), "a pipe cannot be seeked back to write an index: {joined}");
+        assert_eq!(args.iter().filter(|a| *a == "pipe:2").count(), 1, "progress goes beside the data: {joined}");
+    }
+
+    /// The streaming path with the real encoder: what comes out of the pipe is
+    /// an AV1 file a browser plays, produced fragment by fragment.
+    #[tokio::test]
+    async fn a_streamed_conversion_produces_a_playable_file() {
+        use tokio::io::AsyncReadExt;
+        let Some(ffmpeg) = ffmpeg() else {
+            eprintln!("no ffmpeg with libsvtav1: skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("bitmule-video-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = sample(&dir, "sample.mp4");
+        let enc = usable(&ffmpeg).unwrap();
+        let media = probe(&ffmpeg, &input).unwrap();
+        let args = stream_args(&input, &media, Profile::Fast, &enc);
+
+        let ticks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
+        let seen = ticks.clone();
+        let mut streaming = spawn_stream(&ffmpeg, &args, media.duration, move |f| {
+            seen.lock().unwrap().push(f)
+        })
+        .unwrap();
+        let mut pipe = streaming.output().expect("the pipe is there");
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).await.unwrap();
+        drop(pipe);
+        streaming.finish().await.unwrap();
+
+        assert!(bytes.len() > 1000, "{} bytes came out", bytes.len());
+        let out = dir.join("streamed.mp4");
+        std::fs::write(&out, &bytes).unwrap();
+        let after = probe(&ffmpeg, &out).unwrap();
+        assert_eq!(after.video_codec, "av1", "the pipe carries AV1");
+        assert!(after.is_playable_av1(), "{after:?}");
+        assert!(!ticks.lock().unwrap().is_empty(), "progress was reported");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
