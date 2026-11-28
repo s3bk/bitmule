@@ -282,6 +282,57 @@ async fn the_qt_client_shares_and_the_cli_receives() -> Result<()> {
     Ok(())
 }
 
+/// The other way a direct share is made: a file big enough that the window
+/// streams it instead of hashing it first. The link exists before a byte has
+/// been read, the checksum follows the data, and the receiver still gets every
+/// byte — the "post-hash" half of a share, against the prepared one above.
+///
+/// This is also the case that broke on the owner's desktop: the first receiver
+/// left mid-pass, the one-shot source had been read, and the share died with
+/// "a one-shot source can only be read once" when the next one came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_qt_client_streams_a_big_file_and_the_cli_receives_it() -> Result<()> {
+    let Some(qt) = need_qt()? else { return Ok(()) };
+    let env = Env::bring_up_server_only().await?;
+    let src = Scratch::new("files")?;
+    let dst = Scratch::new("files")?;
+    // Over the window's streaming threshold (4 MiB), so it takes the stream
+    // path rather than hashing first.
+    let (file, want) = make_random_file(src.path(), 6 << 20)?;
+
+    let app = QtApp::start(&qt, &env.server_url, &[("BITMULE_QT_SHARE", file.to_str().unwrap())])?;
+    // The link is made before the data is read; that is what "streaming" means.
+    app.wait_for("share: streaming", WAIT)
+        .await
+        .context("the window did not take the streaming path for a 6 MiB file")?;
+    let link = app.wait_for_link().await.context("the window made no link")?;
+    eprintln!("[e2e] the window's link, made before the data was read: {link}");
+
+    let mut receiver = spawn_cli(
+        &env.server_url,
+        &["recv", "--out", dst.path().to_str().unwrap(), &link],
+    )?;
+    let status = tokio::time::timeout(WAIT, receiver.wait())
+        .await
+        .with_context(|| format!("the CLI never finished\n--- the window said ---\n{}", app.transcript()))??;
+    assert!(
+        status.success(),
+        "the receiver failed: {status}\n--- the window said ---\n{}",
+        app.transcript()
+    );
+    assert_eq!(
+        sha256_file(&only_file(dst.path())?)?,
+        want,
+        "the bytes that arrived are not the bytes the window streamed"
+    );
+    let said = app.transcript();
+    assert!(
+        !said.contains("can only be read once"),
+        "the sender read its one-shot source twice:\n{said}"
+    );
+    Ok(())
+}
+
 /// A two-second clip, the way a phone or a camera hands one over: h264 in mp4.
 /// The bytes are nothing in particular; what matters is that it is a video the
 /// client will offer to convert.
