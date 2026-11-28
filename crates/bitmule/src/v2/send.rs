@@ -338,6 +338,35 @@ fn open_upload(url: String) -> (mpsc::Sender<Result<Bytes, std::io::Error>>, Joi
     (tx, post)
 }
 
+/// The upload body of a streaming transfer, kept replaceable: the relay (or a
+/// proxy in front of it) closes an upload whose sender delivered nothing for a
+/// while — which is exactly what a drain, or a pause between repair passes,
+/// looks like. The frames that were already coded must still go out, so a
+/// closed body is replaced with a fresh POST instead of failing the transfer.
+struct Upload {
+    url: String,
+    tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
+    post: JoinHandle<reqwest::Result<reqwest::Response>>,
+}
+
+impl Upload {
+    fn open(url: &str) -> Self {
+        let (tx, post) = open_upload(url.to_string());
+        Upload { url: url.to_string(), tx, post }
+    }
+
+    /// Hand one frame to the relay, reopening the body if it was closed.
+    async fn frame(&mut self, frame: Bytes) -> Result<()> {
+        if self.tx.send(Ok(frame.clone())).await.is_ok() {
+            return Ok(());
+        }
+        info!("the relay closed the upload; opening another");
+        *self = Upload::open(&self.url.clone());
+        ensure!(self.tx.send(Ok(frame)).await.is_ok(), "the relay closed the upload twice");
+        Ok(())
+    }
+}
+
 /// Upload the fountain coded transfer, pass after pass, until aborted. The
 /// relay holds the upload back while no receiver is connected.
 ///
@@ -769,7 +798,7 @@ async fn stream_upload(ctx: &StreamContext) -> Result<()> {
         "/session/{}/{}?token={}",
         ctx.session_id.as_hex(), ctx.our_id.as_hex(), ctx.relay_token.as_hex(),
     ));
-    let (tx, mut post) = open_upload(url);
+    let mut upload = Upload::open(&url);
     let mut stats = SendStats::new("relay");
     let encoder = Arc::new(fountain::Encoder::new());
     let parallel = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
@@ -801,8 +830,23 @@ async fn stream_upload(ctx: &StreamContext) -> Result<()> {
     // nobody is left to ask — when the last missing block has been sent.
     let mut pass = if resumed.is_some() { 1 } else { 0 };
     let mut told_bytes = 0u64;
+    // A one-shot source can only be read once: with the last receiver gone
+    // mid-pass the data still has to be read to the end, or the spool holds a
+    // prefix, no manifest is ever made, and every receiver that comes later
+    // finds the source used up ("a one-shot source can only be read once").
+    // So such a pass is drained: read, coded and hashed as usual, the frames
+    // only not sent — a receiver that arrives afterwards is served from the
+    // spool by the repair passes.
+    let drainable = ctx.spool.is_some();
+    let mut draining = false;
+    // A resumed upload — one woken by a receiver that came after the data was
+    // read, or after a drain — starts by coding the whole data once: the relay
+    // keeps nothing, so a receiver that just joined holds none of it and has
+    // nothing to ask for until it has seen some frames. After that pass only
+    // what a receiver asks for is coded again.
+    let mut full_pass_pending = resumed.is_some();
     loop {
-        if !ctx.served() {
+        if !ctx.served() && !(pass == 0 && drainable) {
             return Ok(()); // the last receiver has gone
         }
         // nothing to code again and nobody to ask: with the first pass done,
@@ -810,7 +854,7 @@ async fn stream_upload(ctx: &StreamContext) -> Result<()> {
         if pass > 0 && resumed.is_some() && size == 0 {
             return Ok(());
         }
-        let wanted: Option<HashSet<u32>> = if pass == 0 {
+        let wanted: Option<HashSet<u32>> = if pass == 0 || full_pass_pending {
             None
         } else {
             let mut asked = ctx.asked_for();
@@ -830,7 +874,7 @@ async fn stream_upload(ctx: &StreamContext) -> Result<()> {
                         woken = changed.changed() => {
                             woken.map_err(|_| anyhow::anyhow!("the upload ended"))?;
                         }
-                        closed = &mut post => {
+                        closed = &mut upload.post => {
                             // the relay drops an upload that sends nothing: with
                             // the data all there is to send, that is the end
                             if let Ok(Ok(response)) = closed {
@@ -843,6 +887,8 @@ async fn stream_upload(ctx: &StreamContext) -> Result<()> {
             }
             asked.map(|blocks| blocks.into_iter().collect())
         };
+        // no list of blocks: this pass codes the whole data, sources and repairs
+        let with_source = wanted.is_none();
         let mut reader = ctx.open(pass).await?;
         let mut encoding = FuturesOrdered::new();
         let (mut block_nr, mut offset) = (0u32, 0u64);
@@ -872,6 +918,10 @@ async fn stream_upload(ctx: &StreamContext) -> Result<()> {
                 let (nr, at) = (block_nr, offset);
                 // the first pass of a one-shot source is what the later passes read back
                 let keep = if pass == 0 { spool.clone() } else { None };
+                // A pass that codes everything is numbered as the first one: the
+                // source symbols are the data itself, and a receiver that holds
+                // none of it cannot rebuild a block from repair symbols alone.
+                let numbering = if with_source { 0 } else { pass };
                 let hashes = hashes.clone();
                 encoding.push_back(tokio::task::spawn_blocking(move || -> Result<Vec<Bytes>> {
                     if let Some(file) = keep {
@@ -879,20 +929,30 @@ async fn stream_upload(ctx: &StreamContext) -> Result<()> {
                     }
                     let encoded = encoder.encode_block(&key, nr, buf, len)?;
                     record_or_check_hash(&mut hashes.lock().unwrap(), pass, nr, encoded.hash())?;
-                    Ok(encoded.frames(pass))
+                    Ok(encoded.frames(numbering))
                 }));
                 block_nr += 1;
                 offset += len as u64;
             }
             let Some(frames) = encoding.next().await else { break };
+            let frames = frames??;
             if !ctx.served() {
-                return Ok(()); // the last receiver left mid-pass
-            }
-            for frame in frames?? {
-                let len = frame.len() as u64;
-                if tx.send(Ok(frame)).await.is_err() {
-                    bail!("relay closed the upload: {:?}", post.await?.map(|r| r.status()));
+                if !(pass == 0 && drainable) {
+                    return Ok(()); // the last receiver left mid-pass
                 }
+                if !draining {
+                    draining = true;
+                    info!("no receiver left: reading the rest into the spool for whoever comes next");
+                }
+            } else if draining {
+                draining = false; // a receiver is back: send again
+            }
+            for frame in frames {
+                if draining {
+                    continue;
+                }
+                let len = frame.len() as u64;
+                upload.frame(frame).await?;
                 stats.sent(len);
             }
             // A first pass over a big file is a long silence otherwise: say how
@@ -906,6 +966,7 @@ async fn stream_upload(ctx: &StreamContext) -> Result<()> {
             }
         }
 
+        full_pass_pending = false;
         if pass == 0 {
             size = offset;
             let checksum = hasher.take().expect("hashed on the first pass").finalize(&ctx.key);
@@ -921,6 +982,10 @@ async fn stream_upload(ctx: &StreamContext) -> Result<()> {
             };
             *hashes.lock().unwrap() = block_hashes;
             ctx.finished.send_replace(Some(Arc::new(Finished { manifest, checksum })));
+            // whoever woke this run holds none of it: code the whole data once
+            if draining {
+                full_pass_pending = true;
+            }
             if size == 0 {
                 return Ok(()); // no blocks, nothing to repair
             }

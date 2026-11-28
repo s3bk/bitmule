@@ -361,6 +361,15 @@ fn hex_short(hash: &[u8; 32]) -> String {
     hash.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
+/// Whether `s` is a link code rather than some other fragment. The code is 48
+/// characters of base 42 (`0-9 A-Z $ * - . / :`); the text codes of before it
+/// were 44 and 43 base64url characters, and the base32 links before those were
+/// 26, 52, 78 or 103. Anything else is a printed message, not a code.
+pub fn is_link_code(s: &str) -> bool {
+    matches!(s.len(), 48 | 44 | 43 | 26 | 52 | 78 | 103)
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_=.$*/:".contains(c))
+}
+
 /// Locate the cargo-built bitmule CLI binary. Prefers a debug build; falls
 /// back to `cargo run`. Set BITMULE_CLI to override.
 pub fn cli_bin() -> String {
@@ -413,7 +422,10 @@ pub async fn drain_stderr(child: &mut Child) -> String {
     use tokio::io::AsyncReadExt;
     let Some(mut se) = child.stderr.take() else { return String::new() };
     let mut buf = Vec::new();
-    let _ = se.read_to_end(&mut buf).await;
+    // A child still running (a share waiting for a receiver) keeps the pipe
+    // open, so a plain read_to_end would wait forever and hide the failure we
+    // are trying to print.
+    let _ = tokio::time::timeout(Duration::from_secs(5), se.read_to_end(&mut buf)).await;
     String::from_utf8_lossy(&buf).into_owned()
 }
 
@@ -499,8 +511,13 @@ pub async fn read_stdout_for_link(child: &mut Child, timeout: Duration) -> Resul
         match tokio::time::timeout(remaining, lines.next_line()).await {
             Ok(Ok(Some(line))) => {
                 if let Some((_, frag)) = line.split_once('#') {
-                    let key: String = frag.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-                    if key.len() == 90 || key.len() == 86 {
+                    // A link code is 48 characters of the base-42 alphabet
+                    // (0-9 A-Z $ * - . / :) or one of the older base32 shapes.
+                    let key: String = frag
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || "-_.$*/:".contains(*c))
+                        .collect();
+                    if is_link_code(&key) {
                         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
                         return Ok(key);
                     }

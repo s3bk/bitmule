@@ -213,6 +213,58 @@ async fn a_kept_pipe_leaves_its_bytes_on_disk_for_the_next_receiver() {
 }
 
 #[tokio::test]
+async fn a_receiver_that_leaves_mid_pass_does_not_use_up_the_source() {
+    let server = start_server().await;
+    let data = payload(BLOCK_PLAIN * 6 + 321);
+    let dir = tempfile::tempdir().unwrap();
+    let kept = dir.path().join("later.mp4");
+    let options = Options { keep_open: true, ..RELAY };
+    // a producer that is still working when the first receiver gives up
+    let source = {
+        let (data, kept) = (data.clone(), kept.clone());
+        let (mut writer, reader) = tokio::io::duplex(256 * 1024);
+        tokio::spawn(async move {
+            for chunk in data.chunks(400_000) {
+                if writer.write_all(chunk).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        });
+        StreamSource::one_shot_keeping(reader, kept)
+    };
+    let (link, sender) = start_sender(&server, source, "later.mp4", options, no_events());
+    let link = link.await.unwrap();
+
+    // the only receiver goes away in the middle of the first pass
+    let first = {
+        let (server, link) = (server.clone(), link.clone());
+        tokio::spawn(async move { receive(&server, &link, options).await })
+    };
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    first.abort();
+
+    // the pass is drained rather than abandoned: the whole source is read, so
+    // the spool and the manifest are complete
+    let mut whole = false;
+    for _ in 0..100 {
+        whole = std::fs::read(&kept).map(|d| d == data).unwrap_or(false);
+        if whole {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(whole, "the source was read to the end with nobody watching");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // and a receiver that comes afterwards is served from the spool
+    let (report, got) = receive(&server, &link, options).await.unwrap();
+    assert_eq!(got, data);
+    assert_eq!(report.manifest.transfer_size, data.len() as u64);
+    sender.abort();
+}
+
+#[tokio::test]
 async fn a_stream_needs_the_relay() {
     let server = start_server().await;
     let webrtc_only = Options { webrtc: true, relay: false, udp: false, keep_open: false };
